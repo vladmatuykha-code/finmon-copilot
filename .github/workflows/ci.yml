@@ -1,5 +1,5 @@
 # Автоматична перевірка на кожен push і pull request:
-# тести без API, якість пошуку по нормативці з порогом, правила алертів Prometheus.
+# тести без API, якість пошуку по нормативці з порогом, перевірка безпеки без API, правила алертів Prometheus.
 # Прогін агентів на 40 спрацюваннях витрачає гроші з API-ключа (~$1.5 для routed),
 # тому запускається вручну: Actions → ci → Run workflow → agent_eval.
 name: ci
@@ -30,6 +30,8 @@ jobs:
         run: uv run pytest -q
       - name: Якість пошуку
         run: uv run python -m evals.run_retrieval_eval --quick && uv run python -m evals.gate retrieval
+      - name: Безпека без API (маскування ПД, детектор injection, межі інструментів)
+        run: uv run python -m evals.run_safety_dryrun && uv run python -m evals.gate safety
       - name: Правила алертів
         run: docker run --rm -v "$PWD/deploy/prometheus:/p" --entrypoint promtool prom/prometheus:v3.5.0 test rules /p/alerts_test.yml
 

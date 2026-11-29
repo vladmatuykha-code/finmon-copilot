@@ -61,7 +61,9 @@ REVIEWER = f"""Ти — старший аналітик фінансового �
 {DECISION_POLICY}"""
 
 
-def get(node: str, version: str = "v3") -> str:
+def get(node: str, version: str = "v3", secure: bool = False, masked: bool = False) -> str:
+    """secure — правило безпеки проти prompt injection; masked — пояснення псевдонімів ПД (finmon/safety.py)."""
+    from ..safety import PRIVACY_NOTE, SECURITY_RULES
     base = {"triage": TRIAGE, "investigator": INVESTIGATOR, "reviewer": REVIEWER}[node]
     addon = {"v1": "", "v2": POLICY_V2_ADDON, "v3": POLICY_V3_ADDON}[version]
-    return base + addon
+    return base + addon + (PRIVACY_NOTE if masked else "") + (SECURITY_RULES if secure else "")

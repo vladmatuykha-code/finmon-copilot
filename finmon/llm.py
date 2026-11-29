@@ -21,7 +21,7 @@ from typing import Any
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from . import obs
+from . import obs, privacy
 from .config import EFFORT, FALLBACK_BETA, FALLBACK_ENABLED, FALLBACK_MODELS, MODELS, PRICES, PROVIDER_FALLBACK, provider_of
 
 
@@ -135,6 +135,12 @@ class LLM:
     def __init__(self, client: anthropic.Anthropic | None = None, gemini_client=None):
         self._client = client  # клієнти створюються при першому виклику: тести і CI працюють без ключів
         self._gemini = gemini_client
+        # Спостерігачі за запитами, які реально йдуть провайдеру: (node, provider, payload). Для перевірки витоків ПД.
+        self.payload_observers: list = []
+
+    def _emit(self, node: str, provider: str, payload: dict) -> None:
+        for fn in self.payload_observers:
+            fn(node, provider, payload)
 
     @property
     def client(self) -> anthropic.Anthropic:
@@ -145,7 +151,15 @@ class LLM:
     # ----- публічний метод, який викликає граф
     def call(self, *, node: str, model_key: str, system: str, messages: list, tools: list | None = None,
              output_format: type[BaseModel] | None = None, max_tokens: int = 16000):
-        """Один запит до моделі. Повертає (message, Usage). З output_format — message.parsed_output."""
+        """Один запит до моделі. Повертає (message, Usage). З output_format — message.parsed_output.
+
+        Єдина точка, через яку дані йдуть до моделі: якщо для розбору активна таблиця псевдонімів
+        (privacy.current()), системний промпт і всі повідомлення користувача, разом із результатами
+        інструментів, маскуються тут — для обох провайдерів і для переключення на резерв.
+        """
+        vault = privacy.current()
+        if vault is not None:
+            system, messages = vault.mask(system), vault.mask_messages(messages)
         try:
             return self._call_one(node, model_key, system, messages, tools, output_format, max_tokens)
         except ProviderUnavailable as e:
@@ -203,6 +217,7 @@ class LLM:
         if model in FALLBACK_MODELS:
             kw["betas"] = [FALLBACK_BETA]
             kw["fallbacks"] = "default"
+        self._emit(node, "anthropic", kw)
         try:
             if output_format is not None:
                 msg = self.client.beta.messages.parse(output_format=output_format, **kw)
@@ -259,6 +274,7 @@ class LLM:
 
         tot = {"in": 0, "out": 0, "cache": 0}
         for _ in range(3):
+            self._emit(node, "google", {"system_instruction": system, "contents": contents})
             try:
                 resp = self.gemini.models.generate_content(model=model, contents=contents, config=config)
             except errors.APIError as e:

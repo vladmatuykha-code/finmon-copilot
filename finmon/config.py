@@ -15,7 +15,7 @@ SYNTH_DIR = DATA_DIR / "synthetic"
 INDEX_DIR = DATA_DIR / "index"
 EVAL_DIR = ROOT / "evals"
 RESULTS_DIR = EVAL_DIR / "results"
-TRACES_DIR = ROOT / "traces"
+TRACES_DIR = Path(os.getenv("FINMON_TRACES_DIR", str(ROOT / "traces")))
 
 EMBED_MODEL = os.getenv("FINMON_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
@@ -64,6 +64,10 @@ DEFAULT_CONFIG = os.getenv("FINMON_CONFIG", "routed")  # найкращий ба
 
 # Рівень effort для моделей, що його підтримують.
 EFFORT = {"triage": "low", "investigator": "medium", "reviewer": "medium"}  # у Gemini — thinking_level
+
+# Безпека (finmon/privacy.py, finmon/safety.py): 0 — вимкнути для порівняння.
+PII_MASKING = os.getenv("FINMON_PII_MASKING", "1") != "0"
+INJECTION_DEFENCES = os.getenv("FINMON_INJECTION_DEFENCES", "1") != "0"
 
 MAX_TOOL_TURNS = 8
 MAX_REVISIONS = 1

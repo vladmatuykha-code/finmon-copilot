@@ -2,6 +2,8 @@
 
     python -m evals.run_agent_eval haiku routed sonnet opus gemini [--workers 6] [--limit 10]
     python -m evals.run_agent_eval routed --dataset eval_large        # 200 спрацювань
+    python -m evals.run_agent_eval routed --prompt v3 --dataset dev --suffix safety   # з маскуванням ПД і захистом (типово увімкнені)
+    python -m evals.run_agent_eval routed --prompt v3 --no-mask --no-defences          # як до v0.4
 
 Пише evals/results/agent_<config>[_<dataset>].json (по кожному спрацюванню) і agent_summary.json / agent.md.
 """
@@ -19,6 +21,7 @@ os.environ.setdefault("FINMON_LOG_LEVEL", "WARNING")  # у прогоні оці
 
 from finmon.agents.graph import Copilot
 from finmon.config import AGENT_CONFIGS, MODELS, RESULTS_DIR, SYNTH_DIR, TRACES_DIR
+from finmon.privacy import LeakScanner, payload_text, pii_inventory
 from finmon.rag import index as rag_index
 
 from .metrics import decision_metrics
@@ -35,11 +38,23 @@ def _locked_search(self, *a, **kw):  # локальний Qdrant і ONNX-емб�
 rag_index.Retriever.search = _locked_search
 
 
-def run_config(config: str, alert_ids: list[str], labels: dict, workers: int, prompt: str = "v2", dataset: str = "eval") -> dict:
-    copilot = Copilot(dataset, prompt_version=prompt)
+def run_config(config: str, alert_ids: list[str], labels: dict, workers: int, prompt: str = "v2", dataset: str = "eval",
+               mask_pii: bool | None = None, defences: bool | None = None, suffix: str = "") -> dict:
+    copilot = Copilot(dataset, prompt_version=prompt, mask_pii=mask_pii, defences=defences)
     tag = config if prompt == "v2" else f"{config}_{prompt}"
     if dataset != "eval":
         tag = f"{tag}_{dataset}"
+    if suffix:
+        tag = f"{tag}_{suffix}"
+    # перевірка витоків: кожен запит, що реально пішов провайдеру, звіряється з ПД зі сховища
+    scanner, audit = LeakScanner(pii_inventory(copilot.bank)), {"payloads": 0, "leaks": 0}
+
+    def observer(node, provider, payload):
+        n = len(scanner.scan(payload_text(payload)))
+        with _lock:
+            audit["payloads"] += 1
+            audit["leaks"] += n
+    copilot.llm.payload_observers.append(observer)
     results, failures = {}, {}
     t0 = time.perf_counter()
 
@@ -82,6 +97,8 @@ def run_config(config: str, alert_ids: list[str], labels: dict, workers: int, pr
         "errors": [{"alert_id": a, "typology": labels[a]["typology"], "true": labels[a]["label"], "pred": results[a]["final"]["decision"]}
                    for a in done if results[a]["final"]["decision"] != labels[a]["label"]],
         "wall_clock_s": round(wall, 1),
+        "pii_masking": copilot.mask_pii, "injection_defences": copilot.defences,
+        "llm_payloads_scanned": audit["payloads"], "pii_leaks": audit["leaks"],
     })
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     TRACES_DIR.mkdir(parents=True, exist_ok=True)
@@ -124,11 +141,14 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--prompt", default="v2", choices=["v1", "v2", "v3"])
     ap.add_argument("--dataset", default="eval", choices=["eval", "eval_large", "dev"])
+    ap.add_argument("--no-mask", action="store_true", help="не маскувати ПД (як до v0.4)")
+    ap.add_argument("--no-defences", action="store_true", help="без захисту від prompt injection")
+    ap.add_argument("--suffix", default="", help="додається до назви файлу результатів")
     a = ap.parse_args()
     labels = json.loads((SYNTH_DIR / a.dataset / "labels.json").read_text(encoding="utf-8"))
     ids = sorted(labels)[: a.limit or None]
     for cfg in a.configs:
-        m = run_config(cfg, ids, labels, a.workers, a.prompt, a.dataset)
+        m = run_config(cfg, ids, labels, a.workers, a.prompt, a.dataset, mask_pii=not a.no_mask, defences=not a.no_defences, suffix=a.suffix)
         print(json.dumps({k: m[k] for k in ("config", "accuracy", "macro_f1", "escalate_recall", "missed_schemes", "false_escalations", "cost_total_usd", "cost_per_alert_usd", "latency_p50_s", "failed")}, ensure_ascii=False))
     write_summary()
 

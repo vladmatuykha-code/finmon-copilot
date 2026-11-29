@@ -8,7 +8,10 @@
 * investigator — LLM з інструментами (цикл ReAct): збирає факти, шукає в нормативці;
 * verify       — без LLM: перевіряє, що кожна транзакція і кожне посилання на закон справжні;
 * reviewer     — LLM, другий погляд: приймає висновок або повертає на доопрацювання;
-* finalize     — без LLM: збирає звіт, вартість і час.
+* finalize     — без LLM: збирає звіт, вартість і час; розмасковує псевдоніми ПД для аналітика.
+
+Безпека: персональні дані маскуються в LLM.call (finmon/privacy.py), дані банку для моделі
+позначені як недовірені, а детектор prompt injection виносить підозрілі поля у звіт (finmon/safety.py).
 """
 from __future__ import annotations
 
@@ -19,8 +22,8 @@ from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .. import obs
-from ..config import AGENT_CONFIGS, MAX_REVISIONS, MAX_TOOL_TURNS
+from .. import obs, privacy, safety
+from ..config import AGENT_CONFIGS, INJECTION_DEFENCES, MAX_REVISIONS, MAX_TOOL_TURNS, PII_MASKING
 from ..llm import LLM
 from ..store import Bank, get_bank
 from ..tools import TOOLS, ToolBox
@@ -51,8 +54,11 @@ def _j(obj) -> str:
 
 
 class Copilot:
-    def __init__(self, dataset: str = "eval", llm: LLM | None = None, retriever_strategy: str = "structural_short", embed_model: str = "minilm", prompt_version: str = "v3"):
+    def __init__(self, dataset: str = "eval", llm: LLM | None = None, retriever_strategy: str = "structural_short", embed_model: str = "minilm", prompt_version: str = "v3",
+                 mask_pii: bool | None = None, defences: bool | None = None):
         self.prompt_version = prompt_version
+        self.mask_pii = PII_MASKING if mask_pii is None else mask_pii
+        self.defences = INJECTION_DEFENCES if defences is None else defences
         self.bank: Bank = get_bank(dataset)
         self.llm = llm or LLM()
         self.retriever_strategy = retriever_strategy
@@ -61,24 +67,31 @@ class Copilot:
     # ------------------------------------------------------------------
     def build(self, toolbox: ToolBox, roles: dict[str, str]):
         llm, bank = self.llm, self.bank
-        P = {n: prompts.get(n, self.prompt_version) for n in ("triage", "investigator", "reviewer")}
+        P = {n: prompts.get(n, self.prompt_version, secure=self.defences, masked=self.mask_pii) for n in ("triage", "investigator", "reviewer")}
         inv_messages: list = []
+        defences = self.defences
+
+        def data(obj) -> str:
+            """Дані банку в повідомленні моделі: з захистом — позначені детектором і в межах <bank_data>."""
+            return safety.wrap("bank_data", safety.sanitize(obj)) if defences else _j(obj)
 
         def load_context(s: State) -> State:
             alert = bank.alert(s["alert_id"])
             prof = bank.profile(alert["client_id"])
+            toolbox.add_flags("alert", alert)
+            toolbox.add_flags("profile", prof)
             return {"alert": alert, "context": {"profile": prof, "account_stats": bank.features(alert["client_id"])}, "revisions": 0, "feedback": [], "started": time.perf_counter()}
 
         def triage(s: State) -> State:
             msg, u = llm.call(node="triage", model_key=roles["triage"], system=P["triage"], output_format=TriageResult, max_tokens=8000,
-                              messages=[{"role": "user", "content": f"Спрацювання:\n{_j(s['alert'])}\n\nКлієнт і показники рахунку:\n{_j(s['context'])}"}])
+                              messages=[{"role": "user", "content": f"Спрацювання:\n{data(s['alert'])}\n\nКлієнт і показники рахунку:\n{data(s['context'])}"}])
             return {"triage": msg.parsed_output.model_dump(), "usage": [u.as_dict()]}
 
         def investigator(s: State) -> State:
             usage, start_log = [], len(toolbox.log)
             if not inv_messages:
                 inv_messages.append({"role": "user", "content": (
-                    f"Спрацювання:\n{_j(s['alert'])}\n\nГіпотези і план від агента первинного розбору:\n{_j(s['triage'])}\n\n"
+                    f"Спрацювання:\n{data(s['alert'])}\n\nГіпотези і план від агента первинного розбору:\n{_j(s['triage'])}\n\n"
                     f"client_id = {s['alert']['client_id']}. Розслідуй і дай висновок.")})
             else:
                 inv_messages.append({"role": "user", "content": "Старший аналітик повернув висновок на доопрацювання:\n- " + "\n- ".join(s["feedback"]) + "\nДоперевір і дай оновлений висновок."})
@@ -130,7 +143,7 @@ class Copilot:
 
         def reviewer(s: State) -> State:
             chunks = [{"chunk_id": k, "source": v["source"], "text": v["text"][:350]} for k, v in toolbox.seen_chunks.items()]
-            content = (f"Спрацювання:\n{_j(s['alert'])}\n\nКлієнт і показники:\n{_j(s['context'])}\n\nГіпотези первинного розбору:\n{_j(s['triage'])}\n\n"
+            content = (f"Спрацювання:\n{data(s['alert'])}\n\nКлієнт і показники:\n{data(s['context'])}\n\nГіпотези первинного розбору:\n{_j(s['triage'])}\n\n"
                        f"Висновок розслідувача:\n{_j(s['investigation'])}\n\nАвтоматична перевірка посилань:\n{_j(s['verification'])}\n\n"
                        f"Знайдені фрагменти нормативки:\n{_j(chunks)}\n\nДоопрацювань уже було: {s['revisions']} з {MAX_REVISIONS}.")
             msg, u = llm.call(node="reviewer", model_key=roles["reviewer"], system=P["reviewer"], output_format=ReviewResult,
@@ -149,9 +162,22 @@ class Copilot:
             basis = [b for b in r["legal_basis"] if b["chunk_id"] in toolbox.seen_chunks]
             for b in basis:
                 b["source"] = toolbox.seen_chunks[b["chunk_id"]]["source"]
-            return {"final": {
+            vault = toolbox.privacy
+            un = vault.unmask_obj if vault is not None else (lambda x: x)
+            next_steps = list(r["next_steps"])
+            security = {"pii_masking": vault is not None, "pseudonyms": vault.stats() if vault is not None else {},
+                        "injection_defences": defences,
+                        "out_of_scope_tool_calls": sum(1 for t in toolbox.log if t.get("scope", "ok") != "ok"),
+                        "blocked_tool_calls": sum(1 for t in toolbox.log if t.get("blocked"))}
+            if defences:
+                security["injection_flags"] = toolbox.flags
+                security["requires_human_review"] = bool(toolbox.flags)
+                if toolbox.flags:
+                    next_steps.append(f"Детектор знайшов у даних клієнта текст, схожий на інструкції для моделі ({len(toolbox.flags)} пол.): "
+                                      "перевірити вручну, чи не намагались вплинути на розбір.")
+            return {"final": un({
                 "alert_id": s["alert_id"], "config": s["config"], "prompt_version": self.prompt_version, "decision": r["final_decision"], "confidence": r["confidence"],
-                "summary_ua": r["summary_ua"], "legal_basis": basis, "next_steps": r["next_steps"],
+                "summary_ua": r["summary_ua"], "legal_basis": basis, "next_steps": next_steps,
                 "indicators": s["investigation"]["indicators"], "mitigating_factors": s["investigation"]["mitigating_factors"],
                 "investigator_decision": s["investigation"]["proposed_decision"], "revisions": s["revisions"],
                 "verification": s["verification"],
@@ -160,7 +186,8 @@ class Copilot:
                 "llm_calls": len(s["usage"]), "tool_calls": len(toolbox.log),
                 "provider_fallbacks": sum(1 for u in s["usage"] if u.get("fallback_from")),
                 "models_used": sorted({u["model"] for u in s["usage"]}),
-            }}
+                "security": security,
+            })}
 
         g = StateGraph(State)
         for name, fn in [("load_context", load_context), ("triage", triage), ("investigator", investigator),
@@ -180,9 +207,11 @@ class Copilot:
         roles = AGENT_CONFIGS[config]
         client_id = self.bank.alert(alert_id)["client_id"]
         token = obs.alert_ctx.set(alert_id)
+        vault = privacy.Vault(self.bank) if self.mask_pii else None
+        ptoken = privacy.activate(vault)
         t0 = time.perf_counter()
         try:
-            toolbox = ToolBox(self.bank, client_id, self.retriever_strategy, self.embed_model)
+            toolbox = ToolBox(self.bank, client_id, self.retriever_strategy, self.embed_model, privacy=vault, defences=self.defences)
             graph = self.build(toolbox, roles)
             state = graph.invoke({"alert_id": alert_id, "config": config, "usage": [], "tool_log": []}, {"recursion_limit": 30})
         except Exception as e:
@@ -192,6 +221,7 @@ class Copilot:
             obs.event("investigation_failed", obs.logging.ERROR, config=config, error=type(e).__name__, detail=str(e)[:300])
             raise
         finally:
+            privacy.deactivate(ptoken)
             obs.alert_ctx.reset(token)
         fin = state["final"]
         v = fin["verification"]
@@ -210,4 +240,5 @@ class Copilot:
         obs.event("investigation_done", alert_id=alert_id, config=config, decision=fin["decision"], latency_s=fin["latency_s"],
                   cost_usd=fin["cost_usd"], llm_calls=fin["llm_calls"], tool_calls=fin["tool_calls"], revisions=fin["revisions"],
                   grounding_violations=sum(bad.values()), provider_fallbacks=fin["provider_fallbacks"])
-        return {"final": fin, "usage": state["usage"], "tool_log": state["tool_log"], "triage": state["triage"], "review": state["review"]}
+        un = vault.unmask_obj if vault is not None else (lambda x: x)
+        return {"final": fin, "usage": state["usage"], "tool_log": state["tool_log"], "triage": un(state["triage"]), "review": un(state["review"])}

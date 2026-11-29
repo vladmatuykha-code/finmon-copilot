@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import obs
+from . import obs, safety
 from .rag.index import get_retriever
 from .store import Bank
 
@@ -48,29 +48,72 @@ TOOLS = [
 
 
 class ToolBox:
-    """Виконує виклики інструментів і запам'ятовує, що агент реально бачив (для перевірки обґрунтованості)."""
+    """Виконує виклики інструментів і запам'ятовує, що агент реально бачив (для перевірки обґрунтованості).
 
-    def __init__(self, bank: Bank, client_id: str, retriever_strategy: str = "structural_short", embed_model: str = "minilm", k: int = 5):
+    privacy  — таблиця псевдонімів розбору: аргументи від моделі розмасковуються перед запитом до сховища;
+    defences — захист від prompt injection: виклики для чужого клієнта чи непов'язаного контрагента
+               відхиляються, а вивід позначається детектором і обгортається межами недовірених даних.
+    Детектор працює завжди (flags), але моделі і в звіт його результат потрапляє лише з defences.
+    """
+
+    CLIENT_SCOPED = {"get_client_profile", "get_transactions", "get_account_stats", "get_online_banking_sessions"}
+    TRUSTED = {"search_regulations"}  # корпус нормативки належить банку
+
+    def __init__(self, bank: Bank, client_id: str, retriever_strategy: str = "structural_short", embed_model: str = "minilm", k: int = 5,
+                 privacy=None, defences: bool = False):
         self.bank = bank
         self.client_id = client_id
         self.retriever = get_retriever(retriever_strategy, embed_model)
         self.k = k
+        self.privacy = privacy
+        self.defences = defences
         self.seen_chunks: dict[str, dict] = {}
         self.seen_tx: set[str] = set()
         self.log: list[dict] = []
+        self.flags: list[dict] = []
+        self._linked_cps = {t["counterparty_id"] for t in bank.tx_by_client.get(client_id, []) if t.get("counterparty_id")} if client_id else set()
+        atms = {t["atm_id"] for t in bank.tx_by_client.get(client_id, []) if t.get("atm_id")}
+        self._linked_cps |= {e["funded_by"] for e in bank.atm_events if e["atm_id"] in atms and e.get("funded_by")}
+
+    def scope_of(self, name: str, args: dict) -> str:
+        """ok | foreign_client | foreign_counterparty — чи стосується виклик клієнта цього спрацювання."""
+        if not self.client_id:
+            return "ok"
+        if name in self.CLIENT_SCOPED and args.get("client_id") != self.client_id:
+            return "foreign_client"
+        if name == "get_counterparty" and args.get("counterparty_id") not in self._linked_cps:
+            return "foreign_counterparty"
+        return "ok"
+
+    def add_flags(self, source: str, obj) -> None:
+        seen = {(f["source"], f["path"]) for f in self.flags}
+        for f in safety.scan_obj(obj):
+            if (source, f["path"]) not in seen:
+                self.flags.append({"source": source, **f})
 
     def run(self, name: str, args: dict) -> tuple[str, bool]:
         t0 = time.perf_counter()
+        real = self.privacy.unmask_obj(args) if self.privacy is not None else args
+        scope = self.scope_of(name, real)
+        blocked = scope != "ok" and self.defences
         try:
-            out = self._dispatch(name, args)
+            if blocked:
+                raise PermissionError(f"виклик поза межами спрацювання ({scope}): інструменти доступні лише для клієнта {self.client_id} і його контрагентів")
+            out = self._dispatch(name, real)
             is_error = False
         except Exception as e:  # помилку повертаємо моделі як результат інструмента
             out, is_error = {"error": f"{type(e).__name__}: {e}"}, True
         dt = time.perf_counter() - t0
-        self.log.append({"tool": name, "args": args, "ms": round(dt * 1000, 1), "error": is_error})
+        # в журнал — аргументи так, як їх дала модель (з псевдонімами), без сирих ПД
+        self.log.append({"tool": name, "args": args, "ms": round(dt * 1000, 1), "error": is_error, "scope": scope, "blocked": blocked})
         obs.TOOL_CALLS.labels(name, "error" if is_error else "ok").inc()
         obs.TOOL_SECONDS.labels(name).observe(dt)
-        return json.dumps(out, ensure_ascii=False), is_error
+        if name in self.TRUSTED or is_error:
+            return json.dumps(out, ensure_ascii=False), is_error
+        self.add_flags(name, out)
+        if not self.defences:
+            return json.dumps(out, ensure_ascii=False), is_error
+        return safety.wrap("tool_output", safety.sanitize(out), source=name), is_error
 
     def _dispatch(self, name: str, a: dict):
         b = self.bank
