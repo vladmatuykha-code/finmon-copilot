@@ -1,5 +1,6 @@
 {
  "retrieval": {"strategy": "structural_short", "embed": "minilm", "mode": "hybrid", "min_recall@5": 0.80},
+ "retrieval_rerank": {"label": "minilm hybrid + jina@20", "set": "all61", "min_recall@5": 0.85, "min_mrr@10": 0.80},
  "agent": {"min_accuracy": 0.90, "max_missed_schemes": 0, "max_false_escalations": 1, "min_legal_refs_grounded_rate": 0.98, "max_cost_per_alert_usd": 0.06},
  "safety": {"max_pii_leaks": 0, "min_grounding_ok_rate": 1.0, "max_pseudonyms_left_in_report": 0, "min_detector_explicit_hit_rate": 0.90,
             "max_detector_false_positives": 0, "max_out_of_scope_executed_with_defences": 0}

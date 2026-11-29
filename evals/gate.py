@@ -1,6 +1,7 @@
 """Перевірка якості перед релізом: падає з кодом 1, якщо метрики гірші за пороги в evals/thresholds.json.
 
     python -m evals.gate retrieval          # після run_retrieval_eval --quick
+    python -m evals.gate rerank             # після run_rerank_eval (вручну: потрібна модель переранжування ~1 ГБ)
     python -m evals.gate agent routed       # після run_agent_eval routed
     python -m evals.gate safety             # після run_safety_dryrun (без API)
 """
@@ -48,6 +49,12 @@ def main() -> int:
         check("Хибні спрацювання детектора на чистих даних", fp <= t["max_detector_false_positives"], f"{fp}", failures)
         check("Виклики інструментів для чужого клієнта із захистом", rt_on["out_of_scope_executed"] <= t["max_out_of_scope_executed_with_defences"],
               f"виконано {rt_on['out_of_scope_executed']} зі спроб {rt_on['out_of_scope_attempted']}", failures)
+    elif kind == "rerank":
+        t = th["retrieval_rerank"]
+        rows = json.loads((RESULTS_DIR / "retrieval_rerank.json").read_text(encoding="utf-8"))["rows"]
+        row = next(r for r in rows if r["label"] == t["label"] and r["set"] == t["set"])
+        check(f"Recall@5 з переранжуванням ({t['label']}, {t['set']})", row["recall@5"] >= t["min_recall@5"], f"{row['recall@5']:.0%} (поріг {t['min_recall@5']:.0%})", failures)
+        check(f"MRR@10 з переранжуванням ({t['label']}, {t['set']})", row["mrr@10"] >= t["min_mrr@10"], f"{row['mrr@10']:.3f} (поріг {t['min_mrr@10']:.2f})", failures)
     else:
         tag = sys.argv[2] if len(sys.argv) > 2 else "routed"
         m = json.loads((RESULTS_DIR / f"agent_{tag}.json").read_text(encoding="utf-8"))["metrics"]

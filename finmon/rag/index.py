@@ -13,7 +13,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 from rank_bm25 import BM25Okapi
 
-from ..config import INDEX_DIR
+from ..config import INDEX_DIR, RERANK_ENABLED, RERANK_MODEL, RERANK_TOP_N
 from .chunking import Chunk, build_all
 
 RRF_K = 60
@@ -86,9 +86,15 @@ def export_vectors(model_key: str = "minilm") -> None:
 
 
 class Retriever:
-    """Пошук по одній стратегії нарізки. mode: bm25 | dense | hybrid."""
+    """Пошук по одній стратегії нарізки. mode: bm25 | dense | hybrid.
 
-    def __init__(self, strategy: str = "structural_short", model_key: str = "minilm", client: QdrantClient | None = None, backend: str = "auto"):
+    rerank=True — після пошуку top-N кандидатів переранжовує крос-енкодер (finmon/rag/rerank.py);
+    reranker можна передати явно (напр. заглушку в тестах), інакше завантажується RERANK_MODEL.
+    """
+
+    def __init__(self, strategy: str = "structural_short", model_key: str = "minilm", client: QdrantClient | None = None, backend: str = "auto",
+                 rerank: bool = RERANK_ENABLED, rerank_top_n: int = RERANK_TOP_N, reranker=None):
+        self.rerank, self.rerank_top_n, self.reranker = rerank, rerank_top_n, reranker
         self.strategy = strategy
         self.model_key = model_key
         self.coll = collection(strategy, model_key)
@@ -113,21 +119,35 @@ class Retriever:
         scores = self.bm25.get_scores(tokenize(query))
         return list(np.argsort(-scores)[:n])
 
-    def search(self, query: str, k: int = 5, mode: str = "hybrid") -> list[dict]:
+    def _hybrid(self, query: str, n: int) -> list[int]:
+        fused: dict[int, float] = {}
+        for ranking in (self._dense(query, 40), self._bm25(query, 40)):
+            for rank, idx in enumerate(ranking):
+                fused[int(idx)] = fused.get(int(idx), 0.0) + 1.0 / (RRF_K + rank + 1)
+        return [i for i, _ in sorted(fused.items(), key=lambda x: -x[1])[:n]]
+
+    def search(self, query: str, k: int = 5, mode: str = "hybrid", rerank: bool | None = None, rerank_top_n: int | None = None) -> list[dict]:
+        rerank = self.rerank if rerank is None else rerank
+        n = max(k, rerank_top_n or self.rerank_top_n) if rerank else k
         if mode == "dense":
-            ids = self._dense(query, k)
+            ids = self._dense(query, n)
         elif mode == "bm25":
-            ids = self._bm25(query, k)
+            ids = self._bm25(query, n)
         else:
-            fused: dict[int, float] = {}
-            for ranking in (self._dense(query, 40), self._bm25(query, 40)):
-                for rank, idx in enumerate(ranking):
-                    fused[int(idx)] = fused.get(int(idx), 0.0) + 1.0 / (RRF_K + rank + 1)
-            ids = [i for i, _ in sorted(fused.items(), key=lambda x: -x[1])[:k]]
+            ids = self._hybrid(query, n)
+        scores: dict[int, float] = {}
+        if rerank:
+            from .rerank import get_reranker, rerank_ids
+            scorer = self.reranker or get_reranker(RERANK_MODEL)
+            ranked = rerank_ids(scorer, query, [int(i) for i in ids], [self.chunks[int(i)].embed_text for i in ids], k)
+            ids, scores = [i for i, _ in ranked], dict(ranked)
         out = []
         for i in ids:
             c = self.chunks[int(i)]
-            out.append({"chunk_id": c.chunk_id, "source": c.header or c.refs[0] if c.refs else c.doc, "refs": c.refs, "text": c.text})
+            hit = {"chunk_id": c.chunk_id, "source": c.header or c.refs[0] if c.refs else c.doc, "refs": c.refs, "text": c.text}
+            if int(i) in scores:
+                hit["rerank_score"] = round(scores[int(i)], 4)
+            out.append(hit)
         return out
 
 

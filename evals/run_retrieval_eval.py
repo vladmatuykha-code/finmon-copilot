@@ -69,6 +69,8 @@ def main() -> None:
     md = ["| Нарізка | Ембединги | Пошук | Recall@5 | MRR@10 | мс/запит |", "|---|---|---|---|---|---|"]
     md += [f"| {r['strategy']} | {r.get('embed', 'minilm')} | {r['mode']} | {r['recall@5']:.0%} | {r['mrr@10']:.2f} | {r['ms_per_query']} |" for r in rows]
     (RESULTS_DIR / "retrieval.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    from .run_rerank_eval import write_md_section
+    write_md_section()  # повертає секцію переранжування з retrieval_rerank.json, якщо вона є
     for c in clients.values():
         c.close()
 
