@@ -6,10 +6,19 @@
 /monitor     — моніторинг: помилки, час, вартість, рішення, переключення провайдерів
 /metrics     — метрики у форматі Prometheus
 /stats       — те саме, що /monitor, у JSON
+
+Людина в контурі (контрольні точки — FINMON_CHECKPOINT):
+POST /alerts/{id}/investigate?hitl=true      — розбір зупиняється перед фінальним рішенням, повертає thread_id і пропозицію
+GET  /investigations/{thread_id}             — стан: done | awaiting_analyst | interrupted
+POST /investigations/{thread_id}/decision    — рішення аналітика: approve або override з іншим рішенням
+POST /investigations/{thread_id}/resume      — продовжити розбір, що впав, з останньої контрольної точки
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 from fastapi.responses import HTMLResponse
 from prometheus_client import make_asgi_app
 
@@ -18,7 +27,7 @@ from .agents.graph import Copilot
 from .config import AGENT_CONFIGS, DEFAULT_CONFIG, MODELS
 from .llm import ModelRefused, ProviderUnavailable
 
-app = FastAPI(title="FinMon Copilot", version="0.2.0",
+app = FastAPI(title="FinMon Copilot", version="0.4.0",
               description="Мультиагентний помічник аналітика фінмоніторингу: LangGraph + Claude і Gemini + RAG по Закону 361-IX і Положенню НБУ №65.")
 app.mount("/metrics", make_asgi_app())
 copilot = Copilot("eval")
@@ -43,19 +52,70 @@ def configs() -> dict:
     return {name: {role: MODELS[m] for role, m in roles.items()} for name, roles in AGENT_CONFIGS.items()}
 
 
-@app.post("/alerts/{alert_id}/investigate")
-def investigate(alert_id: str, config: str = DEFAULT_CONFIG) -> dict:
-    if alert_id not in copilot.bank.alerts:
-        raise HTTPException(404, "Спрацювання не знайдено")
-    if config not in AGENT_CONFIGS:
-        raise HTTPException(400, f"config має бути одним з: {', '.join(AGENT_CONFIGS)}")
+class AnalystDecision(BaseModel):
+    action: Literal["approve", "override"] = "approve"
+    decision: Literal["ESCALATE", "REQUEST_INFO", "CLOSE"] | None = None
+    analyst: str = "analyst"
+    comment: str = ""
+
+
+def _out(res: dict) -> dict:
+    if res["status"] != "done":
+        return res
+    return {**res["final"], "status": "done", "trace": {"llm_calls": res["usage"], "tool_calls": res["tool_log"]}}
+
+
+def _guard(fn, *a, **kw) -> dict:
     try:
-        res = copilot.run(alert_id, config)
+        return _out(fn(*a, **kw))
     except ProviderUnavailable as e:  # і основний, і резервний провайдер недоступні
         raise HTTPException(503, f"Моделі тимчасово недоступні: {e}") from e
     except ModelRefused as e:
         raise HTTPException(422, f"Модель відмовилась розбирати спрацювання: {e}") from e
-    return {**res["final"], "trace": {"llm_calls": res["usage"], "tool_calls": res["tool_log"]}}
+
+
+@app.post("/alerts/{alert_id}/investigate")
+def investigate(alert_id: str, config: str = DEFAULT_CONFIG, hitl: bool = False) -> dict:
+    if alert_id not in copilot.bank.alerts:
+        raise HTTPException(404, "Спрацювання не знайдено")
+    if config not in AGENT_CONFIGS:
+        raise HTTPException(400, f"config має бути одним з: {', '.join(AGENT_CONFIGS)}")
+    if hitl and copilot.checkpointer is None:
+        raise HTTPException(400, "hitl потребує контрольних точок: FINMON_CHECKPOINT не може бути none")
+    return _guard(copilot.start, alert_id, config, hitl=hitl)
+
+
+def _known(thread_id: str) -> dict:
+    if copilot.checkpointer is None:
+        raise HTTPException(400, "Контрольні точки вимкнено (FINMON_CHECKPOINT=none)")
+    try:
+        return copilot.status(thread_id)
+    except KeyError as e:
+        raise HTTPException(404, "Розбір не знайдено") from e
+
+
+@app.get("/investigations/{thread_id}")
+def investigation(thread_id: str) -> dict:
+    return _out(_known(thread_id))
+
+
+@app.post("/investigations/{thread_id}/decision")
+def decide(thread_id: str, body: AnalystDecision) -> dict:
+    if _known(thread_id)["status"] != "awaiting_analyst":
+        raise HTTPException(409, "Розбір не чекає рішення аналітика")
+    if body.action == "override" and body.decision is None:
+        raise HTTPException(422, "Для override потрібне decision")
+    return _guard(copilot.resume, thread_id, body.model_dump())
+
+
+@app.post("/investigations/{thread_id}/resume")
+def resume(thread_id: str) -> dict:
+    st = _known(thread_id)
+    if st["status"] == "awaiting_analyst":
+        raise HTTPException(409, "Розбір чекає рішення аналітика: POST /investigations/{thread_id}/decision")
+    if st["status"] == "done":
+        return _out(st)
+    return _guard(copilot.resume, thread_id)
 
 
 @app.get("/stats")

@@ -11,7 +11,7 @@ from mcp.client.stdio import stdio_client
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {"list_alerts", "get_alert", "get_client_profile", "get_transactions", "get_account_stats",
             "get_counterparty", "check_watchlists", "get_online_banking_sessions", "get_atm_activity",
-            "search_regulations", "investigate_alert"}
+            "search_regulations", "investigate_alert", "decide_investigation"}
 
 
 async def _session_check() -> tuple[set[str], list, dict]:

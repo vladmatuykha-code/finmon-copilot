@@ -87,6 +87,57 @@ def _get(b, key, default=None):
     return b.get(key, default) if isinstance(b, dict) else getattr(b, key, default)
 
 
+def dump_blocks(content) -> list:
+    """Блоки відповіді моделі → прості словники, які можна зберегти в контрольній точці графа.
+
+    Блоки Anthropic SDK серіалізуються так само, як їх відправляє в API сам SDK, тож відновлена
+    історія дає ідентичний запит. Блоки Gemini зберігають оригінальну частину відповіді (з thought_signature).
+    """
+    if isinstance(content, str):
+        return content
+    out = []
+    for b in content:
+        if isinstance(b, (dict, str)):
+            out.append(b)
+        elif isinstance(b, Block):
+            if b.raw is not None:
+                out.append({"type": b.type, "text": b.text, "id": b.id, "name": b.name, "input": b.input,
+                            "gemini_part": b.raw.model_dump(mode="json", exclude_none=True)})
+            elif b.type in ("tool_use", "submit"):
+                out.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
+            elif b.type == "text" and b.text.strip():
+                out.append({"type": "text", "text": b.text})
+        elif isinstance(b, BaseModel):
+            try:
+                from anthropic._utils._json import openapi_model_dump
+                out.append(openapi_model_dump(b))
+            except ImportError:  # pragma: no cover - інша версія SDK
+                out.append(b.model_dump(mode="json", exclude_unset=True, by_alias=True))
+        else:  # SimpleNamespace і подібні (фейкові моделі в тестах)
+            out.append({k: v for k, v in vars(b).items() if v is not None})
+    return out
+
+
+def load_messages(messages: list) -> list:
+    """Історія з контрольної точки → формат для LLM.call: блоки Gemini знову стають Block з оригінальною частиною."""
+    out = []
+    for m in messages:
+        c = m["content"]
+        if m["role"] == "assistant" and isinstance(c, list) and any(isinstance(b, dict) and "gemini_part" in b for b in c):
+            from google.genai import types
+            blocks = []
+            for b in c:
+                if isinstance(b, dict) and "gemini_part" in b:
+                    blocks.append(Block(b["type"], text=b.get("text", ""), id=b.get("id", ""), name=b.get("name", ""),
+                                        input=b.get("input") or {}, raw=types.Part.model_validate(b["gemini_part"])))
+                else:
+                    blocks.append(b)
+            out.append({"role": "assistant", "content": blocks})
+        else:
+            out.append(m)
+    return out
+
+
 def _chaos() -> set[str]:
     """FINMON_CHAOS=anthropic імітує збій провайдера — щоб перевірити переключення на резерв."""
     return {p.strip() for p in os.getenv("FINMON_CHAOS", "").split(",") if p.strip()}

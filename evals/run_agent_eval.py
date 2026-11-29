@@ -16,6 +16,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 os.environ.setdefault("FINMON_LOG_LEVEL", "WARNING")  # у прогоні оцінки лишаємо тільки попередження і помилки
+# Пакетна оцінка: без паузи на аналітика (hitl=False, рішення моделі приймається автоматично) і без запису
+# контрольних точок на диск; результати ті самі, що з checkpointer (tests/test_checkpoint.py). Можна перевизначити.
+os.environ.setdefault("FINMON_CHECKPOINT", "none")
 
 from finmon.agents.graph import Copilot
 from finmon.config import AGENT_CONFIGS, MODELS, RESULTS_DIR, SYNTH_DIR, TRACES_DIR
