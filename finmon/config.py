@@ -12,10 +12,17 @@ load_dotenv(ROOT / ".env")
 DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 SYNTH_DIR = DATA_DIR / "synthetic"
-INDEX_DIR = DATA_DIR / "index"
+INDEX_DIR = Path(os.getenv("FINMON_INDEX_DIR", str(DATA_DIR / "index")))
 EVAL_DIR = ROOT / "evals"
 RESULTS_DIR = EVAL_DIR / "results"
 TRACES_DIR = ROOT / "traces"
+
+# Переранжування результатів гібридного пошуку крос-енкодером (finmon/rag/rerank.py).
+# За замовчуванням вимкнене: на 61 питанні піднімає MRR і Recall@1, але Recall@5 статистично не змінює
+# (агент і так отримує всі 5 фрагментів), а запит стає повільнішим на ~1.2 с на CPU. Див. evals/results/retrieval.md.
+RERANK_ENABLED = os.getenv("FINMON_RERANK", "0") == "1"
+RERANK_MODEL = os.getenv("FINMON_RERANK_MODEL", "jinaai/jina-reranker-v2-base-multilingual")
+RERANK_TOP_N = int(os.getenv("FINMON_RERANK_TOP_N", "20"))  # скільки кандидатів гібриду переранжовувати
 
 EMBED_MODEL = os.getenv("FINMON_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 

@@ -1,6 +1,6 @@
 [project]
 name = "finmon-copilot"
-version = "0.3.0"
+version = "0.4.0"
 description = "Мультиагентний помічник аналітика фінмоніторингу: LangGraph + Claude + RAG по Закону 361-IX і Положенню НБУ №65 + MCP-сервер"
 requires-python = ">=3.11"
 dependencies = [

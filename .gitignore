@@ -8,3 +8,4 @@ traces/
 models/
 evals/results/*_partial.json
 docs/PROJECT_GUIDE_RU.md
+data/index_v4/
