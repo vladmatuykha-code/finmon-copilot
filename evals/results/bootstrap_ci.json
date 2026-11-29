@@ -1,0 +1,82 @@
+{
+ "n_boot": 2000,
+ "rows": [
+  {
+   "n": 200,
+   "accuracy": 0.99,
+   "accuracy_ci": [
+    0.975,
+    1.0
+   ],
+   "macro_f1": 0.985,
+   "macro_f1_ci": [
+    0.961,
+    1.0
+   ],
+   "missed_schemes": 0,
+   "false_escalations": 0,
+   "name": "agent_routed_v3_eval_large",
+   "dataset": "eval_large",
+   "cost_per_alert_usd": 0.0366,
+   "latency_p50_s": 43.0
+  },
+  {
+   "n": 200,
+   "accuracy": 0.925,
+   "accuracy_ci": [
+    0.885,
+    0.96
+   ],
+   "macro_f1": 0.87,
+   "macro_f1_ci": [
+    0.805,
+    0.926
+   ],
+   "missed_schemes": 0,
+   "false_escalations": 0,
+   "name": "agent_routed_eval_large",
+   "dataset": "eval_large",
+   "cost_per_alert_usd": 0.0358,
+   "latency_p50_s": 43.2
+  },
+  {
+   "n": 200,
+   "accuracy": 0.905,
+   "accuracy_ci": [
+    0.865,
+    0.945
+   ],
+   "macro_f1": 0.837,
+   "macro_f1_ci": [
+    0.767,
+    0.901
+   ],
+   "missed_schemes": 3,
+   "false_escalations": 0,
+   "name": "agent_gemini_lite_eval_large",
+   "dataset": "eval_large",
+   "cost_per_alert_usd": 0.0153,
+   "latency_p50_s": 13.9
+  }
+ ],
+ "paired": [
+  {
+   "a": "agent_routed_v3_eval_large",
+   "b": "agent_routed_eval_large",
+   "n": 200,
+   "accuracy_diff_ci": [
+    0.03,
+    0.105
+   ]
+  },
+  {
+   "a": "agent_routed_v3_eval_large",
+   "b": "agent_gemini_lite_eval_large",
+   "n": 200,
+   "accuracy_diff_ci": [
+    0.04,
+    0.13
+   ]
+  }
+ ]
+}
