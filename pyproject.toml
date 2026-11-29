@@ -1,11 +1,12 @@
 [project]
 name = "finmon-copilot"
-version = "0.3.0"
+version = "0.4.0"
 description = "Мультиагентний помічник аналітика фінмоніторингу: LangGraph + Claude + RAG по Закону 361-IX і Положенню НБУ №65 + MCP-сервер"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=2.7",
     "langgraph>=1.2",
+    "langgraph-checkpoint-sqlite>=3.1",
     "langchain-text-splitters>=0.3",
     "qdrant-client>=1.15",
     "fastembed>=0.7",
@@ -22,7 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx>=0.27"]
+postgres = ["langgraph-checkpoint-postgres>=3", "psycopg[binary]>=3.2"]
 nlp = ["torch>=2.5", "transformers>=4.50", "peft>=0.13", "accelerate>=1.0", "sentencepiece>=0.2"]
 
 [build-system]

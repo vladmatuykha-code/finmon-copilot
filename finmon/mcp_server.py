@@ -2,7 +2,7 @@
 
 Аналітик може розбирати спрацювання прямо в чаті з Claude: Claude сам викликає ті самі
 інструменти, що й агент-розслідувач (анкета, транзакції, контрагенти, санкційні переліки,
-пошук по нормативці), або запускає весь граф агентів одним інструментом.
+пошук по нормативці), або запускає весь граф агентів одним інструментом (з паузою на рішення аналітика — hitl).
 
 Усі інструменти даних — лише на читання. Запуск:
     python -m finmon.mcp_server                       # stdio, набір eval
@@ -112,14 +112,27 @@ def search_regulations(query: str) -> list[dict]:
     return _call("search_regulations", {"query": query})
 
 
-@mcp.tool()
-def investigate_alert(alert_id: str, config: str = "routed") -> dict:
-    """Запускає весь граф агентів (triage → investigator → verify → reviewer) і повертає рішення зі звітом.
-    Витрачає токени LLM: близько $0.04 на розбір у конфігурації routed."""
+@lru_cache(maxsize=1)
+def _copilot():
     from .agents.graph import Copilot  # важкий імпорт лише за потреби
+    return Copilot(DATASET)
 
-    res = Copilot(DATASET).run(alert_id, config)
-    return res["final"]
+
+@mcp.tool()
+def investigate_alert(alert_id: str, config: str = "routed", hitl: bool = False) -> dict:
+    """Запускає весь граф агентів (triage → investigator → verify → reviewer) і повертає рішення зі звітом.
+    hitl=true — граф зупиняється перед фінальним рішенням і повертає thread_id і пропозицію; рішення — decide_investigation.
+    Витрачає токени LLM: близько $0.04 на розбір у конфігурації routed."""
+    res = _copilot().start(alert_id, config, hitl=hitl)
+    return res["final"] if res["status"] == "done" else res
+
+
+@mcp.tool()
+def decide_investigation(thread_id: str, action: str = "approve", decision: str = "", analyst: str = "analyst", comment: str = "") -> dict:
+    """Рішення аналітика для розбору на паузі: action=approve (прийняти пропозицію моделі) або override з decision
+    ESCALATE | REQUEST_INFO | CLOSE. Звіт фіксує, хто вирішив і чи змінено рішення моделі. Модель не викликається."""
+    res = _copilot().resume(thread_id, {"action": action, "decision": decision or None, "analyst": analyst, "comment": comment})
+    return res["final"] if res["status"] == "done" else res
 
 
 def main() -> None:
