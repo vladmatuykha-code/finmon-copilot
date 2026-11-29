@@ -72,7 +72,10 @@ class ScriptedLLM:
             if m["role"] == "user" and isinstance(m["content"], list):
                 for b in m["content"]:
                     if b.get("type") == "tool_result":
-                        data = json.loads(b["content"])
+                        body = b["content"]
+                        if body.startswith("<tool_output"):  # із захистом від injection вивід обгорнуто межами недовірених даних
+                            body = body[body.find("\n") + 1: body.rfind("\n")]
+                        data = json.loads(body)
                         if isinstance(data, list):
                             refs.append(data[0]["chunk_id"])
                         else:

@@ -17,6 +17,12 @@
 у State, а не в замиканнях Python: після кожного вузла він записується в checkpointer
 (finmon/checkpoint.py) під thread_id = «<alert_id>:<run_id>». Тому розбір, що впав, продовжується
 з останнього завершеного вузла, а пауза на рішення аналітика переживає перезапуск процесу.
+
+Безпека (finmon/privacy.py, finmon/safety.py): персональні дані маскуються в LLM.call. Таблиця
+псевдонімів розбору (Vault) теж лежить у State (pii_vault) і відновлюється перед кожним вузлом —
+тому після відновлення в новому процесі модель бачить ті самі псевдоніми, а звіт розмасковується
+правильно. Дані банку для моделі позначені як недовірені, знахідки детектора prompt injection
+(injection_flags) і журнал меж інструментів (scope у tool_log) — теж у State.
 """
 from __future__ import annotations
 
@@ -29,9 +35,9 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from .. import obs
+from .. import obs, privacy, safety
 from ..checkpoint import make_checkpointer
-from ..config import AGENT_CONFIGS, MAX_REVISIONS, MAX_TOOL_TURNS
+from ..config import AGENT_CONFIGS, INJECTION_DEFENCES, MAX_REVISIONS, MAX_TOOL_TURNS, PII_MASKING
 from ..llm import LLM, dump_blocks, load_messages
 from ..store import Bank, get_bank
 from ..tools import TOOLS, ToolBox
@@ -56,6 +62,9 @@ class State(TypedDict, total=False):
     inv_next: str
     seen_tx: list
     seen_chunks: dict
+    # безпека: таблиця псевдонімів ПД (лише локально, у контрольній точці) і знахідки детектора injection
+    pii_vault: dict
+    injection_flags: list
     investigation: dict
     verification: dict
     review: dict
@@ -104,8 +113,10 @@ def normalize_answer(answer: Any) -> dict:
 
 class Copilot:
     def __init__(self, dataset: str = "eval", llm: LLM | None = None, retriever_strategy: str = "structural_short", embed_model: str = "minilm",
-                 prompt_version: str = "v3", checkpointer: Any = "env"):
+                 prompt_version: str = "v3", checkpointer: Any = "env", mask_pii: bool | None = None, defences: bool | None = None):
         self.prompt_version = prompt_version
+        self.mask_pii = PII_MASKING if mask_pii is None else mask_pii
+        self.defences = INJECTION_DEFENCES if defences is None else defences
         self.bank: Bank = get_bank(dataset)
         self.llm = llm or LLM()
         self.retriever_strategy = retriever_strategy
@@ -122,15 +133,45 @@ class Copilot:
 
     def _toolbox(self, s: State) -> ToolBox:
         """ToolBox з пам'яттю, відновленою зі стану: після перезапуску verify бачить те саме, що й до збою."""
-        tb = ToolBox(self.bank, s["alert"]["client_id"], self.retriever_strategy, self.embed_model)
+        tb = ToolBox(self.bank, s["alert"]["client_id"], self.retriever_strategy, self.embed_model,
+                     privacy=privacy.current(), defences=self.defences)
         tb.seen_tx = set(s.get("seen_tx") or [])
         tb.seen_chunks = dict(s.get("seen_chunks") or {})
+        tb.flags = list(s.get("injection_flags") or [])
         return tb
+
+    def vault_of(self, s: dict) -> privacy.Vault | None:
+        """Таблиця псевдонімів зі стану (або нова) — однакова до і після відновлення розбору."""
+        return privacy.Vault.load(self.bank, s.get("pii_vault")) if self.mask_pii else None
+
+    def unmask(self, s: dict, obj):
+        v = self.vault_of(s)
+        return v.unmask_obj(obj) if v is not None else obj
+
+    def _private(self, fn):
+        """Обгортка вузла: активує таблицю псевдонімів зі стану на час вузла і повертає оновлену в State."""
+        def node(s: State) -> State:
+            vault = self.vault_of(s)
+            token = privacy.activate(vault)
+            try:
+                out = fn(s)
+            finally:
+                privacy.deactivate(token)
+            if vault is not None:
+                out = {**(out or {}), "pii_vault": vault.dump()}
+            return out
+        node.__name__ = fn.__name__
+        return node
 
     # ------------------------------------------------------------------
     def build(self):
         bank = self.bank
-        P = {n: prompts.get(n, self.prompt_version) for n in ("triage", "investigator", "reviewer")}
+        P = {n: prompts.get(n, self.prompt_version, secure=self.defences, masked=self.mask_pii) for n in ("triage", "investigator", "reviewer")}
+        defences = self.defences
+
+        def data(obj) -> str:
+            """Дані банку в повідомленні моделі: з захистом — позначені детектором і в межах <bank_data>."""
+            return safety.wrap("bank_data", safety.sanitize(obj)) if defences else _j(obj)
 
         def roles(s: State) -> dict[str, str]:
             return AGENT_CONFIGS[s["config"]]
@@ -138,12 +179,13 @@ class Copilot:
         def load_context(s: State) -> State:
             alert = bank.alert(s["alert_id"])
             prof = bank.profile(alert["client_id"])
+            flags = [{"source": src, **f} for src, obj in (("alert", alert), ("profile", prof)) for f in safety.scan_obj(obj)]
             return {"alert": alert, "context": {"profile": prof, "account_stats": bank.features(alert["client_id"])}, "revisions": 0, "feedback": [],
-                    "inv_messages": [], "inv_turn": 0, "seen_tx": [], "seen_chunks": {}, "started": time.time()}
+                    "inv_messages": [], "inv_turn": 0, "seen_tx": [], "seen_chunks": {}, "injection_flags": flags, "pii_vault": {}, "started": time.time()}
 
         def triage(s: State) -> State:
             msg, u = self.llm.call(node="triage", model_key=roles(s)["triage"], system=P["triage"], output_format=TriageResult, max_tokens=8000,
-                                   messages=[{"role": "user", "content": f"Спрацювання:\n{_j(s['alert'])}\n\nКлієнт і показники рахунку:\n{_j(s['context'])}"}])
+                                   messages=[{"role": "user", "content": f"Спрацювання:\n{data(s['alert'])}\n\nКлієнт і показники рахунку:\n{data(s['context'])}"}])
             return {"triage": msg.parsed_output.model_dump(), "usage": [u.as_dict()]}
 
         def investigator(s: State) -> State:
@@ -152,7 +194,7 @@ class Copilot:
             if turn == 0:
                 if not msgs:
                     msgs.append({"role": "user", "content": (
-                        f"Спрацювання:\n{_j(s['alert'])}\n\nГіпотези і план від агента первинного розбору:\n{_j(s['triage'])}\n\n"
+                        f"Спрацювання:\n{data(s['alert'])}\n\nГіпотези і план від агента первинного розбору:\n{_j(s['triage'])}\n\n"
                         f"client_id = {s['alert']['client_id']}. Розслідуй і дай висновок.")})
                 else:
                     msgs.append({"role": "user", "content": "Старший аналітик повернув висновок на доопрацювання:\n- " + "\n- ".join(s["feedback"]) + "\nДоперевір і дай оновлений висновок."})
@@ -184,7 +226,7 @@ class Copilot:
                 out, err = tb.run(c["name"], c["input"])
                 results.append({"type": "tool_result", "tool_use_id": c["id"], "content": out, "is_error": err})
             msgs.append({"role": "user", "content": results})
-            return {"inv_messages": msgs, "seen_tx": sorted(tb.seen_tx), "seen_chunks": tb.seen_chunks, "tool_log": tb.log}
+            return {"inv_messages": msgs, "seen_tx": sorted(tb.seen_tx), "seen_chunks": tb.seen_chunks, "tool_log": tb.log, "injection_flags": tb.flags}
 
         def verify(s: State) -> State:
             cid = s["alert"]["client_id"]
@@ -210,7 +252,7 @@ class Copilot:
 
         def reviewer(s: State) -> State:
             chunks = [{"chunk_id": k, "source": v["source"], "text": v["text"][:350]} for k, v in (s.get("seen_chunks") or {}).items()]
-            content = (f"Спрацювання:\n{_j(s['alert'])}\n\nКлієнт і показники:\n{_j(s['context'])}\n\nГіпотези первинного розбору:\n{_j(s['triage'])}\n\n"
+            content = (f"Спрацювання:\n{data(s['alert'])}\n\nКлієнт і показники:\n{data(s['context'])}\n\nГіпотези первинного розбору:\n{_j(s['triage'])}\n\n"
                        f"Висновок розслідувача:\n{_j(s['investigation'])}\n\nАвтоматична перевірка посилань:\n{_j(s['verification'])}\n\n"
                        f"Знайдені фрагменти нормативки:\n{_j(chunks)}\n\nДоопрацювань уже було: {s['revisions']} з {MAX_REVISIONS}.")
             msg, u = self.llm.call(node="reviewer", model_key=roles(s)["reviewer"], system=P["reviewer"], output_format=ReviewResult,
@@ -228,13 +270,15 @@ class Copilot:
         def propose(s: State) -> State:
             """Пропозиція моделі для аналітика: рішення, впевненість, перевірені докази."""
             r, inv = s["review"], s["investigation"]
-            return {"proposed_at": time.time(), "proposal": {
+            # аналітик бачить справжні дані: псевдоніми розмасковуються локально, моделі пропозиція не надсилається
+            return {"proposed_at": time.time(), "proposal": self.unmask(s, {
                 "alert_id": s["alert_id"], "thread_id": s.get("thread_id"), "proposed_decision": r["final_decision"], "confidence": r["confidence"],
                 "summary_ua": r["summary_ua"], "legal_basis": _verified_basis(r, s.get("seen_chunks") or {}), "next_steps": r["next_steps"],
                 "indicators": inv["indicators"], "mitigating_factors": inv["mitigating_factors"], "missing_information": inv.get("missing_information", []),
                 "investigator_decision": inv["proposed_decision"], "revisions": s["revisions"], "verification": s["verification"],
                 "cost_usd_so_far": round(sum(u["cost_usd"] for u in s["usage"]), 5),
-            }}
+                "security": _security(s, defences, self.mask_pii),
+            })}
 
         def human_review(s: State) -> State:
             if s.get("hitl"):
@@ -249,10 +293,15 @@ class Copilot:
             r, h = s["review"], s["human"]
             override = h["action"] == "override" and h["decision"] != r["final_decision"]
             wait = max(0.0, h["decided_at"] - s["proposed_at"]) if h["mode"] == "analyst" else 0.0
-            return {"final": {
+            sec = _security(s, defences, self.mask_pii)
+            next_steps = list(r["next_steps"])
+            if sec.get("requires_human_review"):
+                next_steps.append(f"Детектор знайшов у даних клієнта текст, схожий на інструкції для моделі ({len(sec['injection_flags'])} пол.): "
+                                  "перевірити вручну, чи не намагались вплинути на розбір.")
+            return {"final": self.unmask(s, {
                 "alert_id": s["alert_id"], "config": s["config"], "prompt_version": self.prompt_version,
                 "decision": h["decision"] if h["action"] == "override" else r["final_decision"], "confidence": r["confidence"],
-                "summary_ua": r["summary_ua"], "legal_basis": _verified_basis(r, s.get("seen_chunks") or {}), "next_steps": r["next_steps"],
+                "summary_ua": r["summary_ua"], "legal_basis": _verified_basis(r, s.get("seen_chunks") or {}), "next_steps": next_steps,
                 "indicators": s["investigation"]["indicators"], "mitigating_factors": s["investigation"]["mitigating_factors"],
                 "investigator_decision": s["investigation"]["proposed_decision"], "revisions": s["revisions"],
                 "verification": s["verification"],
@@ -265,12 +314,14 @@ class Copilot:
                 "llm_calls": len(s["usage"]), "tool_calls": len(s.get("tool_log") or []),
                 "provider_fallbacks": sum(1 for u in s["usage"] if u.get("fallback_from")),
                 "models_used": sorted({u["model"] for u in s["usage"]}),
-            }}
+                "security": sec,
+            })}
 
         g = StateGraph(State)
+        private = {"triage", "investigator", "tools", "reviewer"}  # вузли, що звертаються до моделі або розмасковують аргументи інструментів
         for name, fn in [("load_context", load_context), ("triage", triage), ("investigator", investigator), ("tools", tools),
                          ("verify", verify), ("reviewer", reviewer), ("propose", propose), ("human_review", human_review), ("finalize", finalize)]:
-            g.add_node(name, fn)
+            g.add_node(name, self._private(fn) if name in private else fn)
         g.add_edge(START, "load_context")
         g.add_edge("load_context", "triage")
         g.add_edge("triage", "investigator")
@@ -354,10 +405,9 @@ class Copilot:
         return {"status": "interrupted", "thread_id": thread_id, "alert_id": v["alert_id"], "next": list(snap.next),
                 "llm_calls_done": len(v.get("usage") or [])}
 
-    @staticmethod
-    def _done(state: dict, thread_id: str) -> dict:
+    def _done(self, state: dict, thread_id: str) -> dict:
         return {"status": "done", "thread_id": thread_id, "final": state["final"], "usage": state["usage"], "tool_log": state["tool_log"],
-                "triage": state["triage"], "review": state["review"]}
+                "triage": self.unmask(state, state["triage"]), "review": self.unmask(state, state["review"])}
 
     @staticmethod
     def _record(fin: dict) -> None:
@@ -386,6 +436,18 @@ class Copilot:
         if res["status"] != "done":  # pragma: no cover - без hitl граф завжди доходить до кінця або падає
             raise RuntimeError(f"Розбір не завершено: {res['status']}")
         return res
+
+
+def _security(s: dict, defences: bool, masked: bool) -> dict:
+    """Безпека розбору для звіту: маскування, виклики поза межами спрацювання, знахідки детектора injection."""
+    log = s.get("tool_log") or []
+    flags = s.get("injection_flags") or []
+    out = {"pii_masking": masked, "pseudonyms": (s.get("pii_vault") or {}).get("counts", {}), "injection_defences": defences,
+           "out_of_scope_tool_calls": sum(1 for t in log if t.get("scope", "ok") != "ok"),
+           "blocked_tool_calls": sum(1 for t in log if t.get("blocked"))}
+    if defences:
+        out.update(injection_flags=flags, requires_human_review=bool(flags))
+    return out
 
 
 def _tool_calls(msg: dict) -> list[dict]:
